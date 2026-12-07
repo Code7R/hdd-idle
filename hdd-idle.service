@@ -1,14 +1,13 @@
 [Unit]
-Description=HDD no-activity suspender
+Description=Suspend idle hard disks
 After=local-fs.target
 
 [Service]
-# suspend disks after roughly 4 minutes of inactivity
-# remove HDDSDEBUG assignment to get the logs silent
-Environment=HDDSUSPINT=250 HDDSDEBUG=1
-ExecStart=/usr/local/sbin/hdd-idle
 Type=simple
+ExecStart=/usr/local/sbin/hdd-idle
+Environment=RUST_LOG=info
 Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
