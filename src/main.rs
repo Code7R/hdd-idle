@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use glob::Pattern;
-use log::{debug, error, warn};
+use log::{LevelFilter, debug, error, warn};
+use simple_logger::SimpleLogger;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::{File, OpenOptions};
@@ -40,8 +41,11 @@ struct DiskStats {
 }
 
 fn main() -> Result<()> {
-    let _ = simple_logger::init_with_env();
-    //env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    SimpleLogger::new()
+        .with_level(LevelFilter::Info)
+        .env()
+        .init()
+        .unwrap();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let cli = match Cli::parse_from(&args) {
         Ok(cli) => cli,
@@ -84,7 +88,10 @@ fn run(cli: Cli) -> Result<()> {
             previous.insert(device.clone(), stats);
 
             if force {
-                debug!("forcing suspend after {force_cycles} cycles: {}", device.display());
+                debug!(
+                    "forcing suspend after {force_cycles} cycles: {}",
+                    device.display()
+                );
                 match open_device(&device) {
                     Ok(file) => suspend(&file, &device),
                     Err(err) => error!("cannot open {}: {err}", device.display()),
@@ -112,7 +119,10 @@ fn run(cli: Cli) -> Result<()> {
                     Err(err) => error!("cannot open {}: {err}", device.display()),
                 }
             } else {
-                debug!("I/O activity detected or first observation: {}", device.display());
+                debug!(
+                    "I/O activity detected or first observation: {}",
+                    device.display()
+                );
             }
         }
     }
@@ -146,7 +156,13 @@ fn read_diskstats(pattern: &Pattern) -> Result<HashMap<PathBuf, DiskStats>> {
                 continue;
             }
         };
-        result.insert(device, DiskStats { reads_completed, writes_completed });
+        result.insert(
+            device,
+            DiskStats {
+                reads_completed,
+                writes_completed,
+            },
+        );
     }
     Ok(result)
 }
@@ -173,9 +189,7 @@ fn power_mode(file: &File, device: &Path) -> PowerMode {
     args = [WIN_CHECKPOWERMODE2, 0, 0, 0];
     match drive_cmd(file.as_raw_fd(), &mut args) {
         Ok(()) => decode_power_mode(&args),
-        Err(err)
-            if err.raw_os_error() == Some(libc::EIO) && args[0] == 0 && args[1] == 0 =>
-        {
+        Err(err) if err.raw_os_error() == Some(libc::EIO) && args[0] == 0 && args[1] == 0 => {
             PowerMode::StandbyOrSleeping
         }
         Err(err) => {

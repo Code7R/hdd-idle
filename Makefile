@@ -12,7 +12,7 @@ build:
 
 install:
 	install -Dm755 $(TARGET) $(DESTDIR)$(BINDIR)/hdd-idle
-	install -m 644 -D hdd-idle.service $(PREFIX)/lib/systemd/system/hdd-idle.service
+	install -Dm644 hdd-idle.service $(PREFIX)/lib/systemd/system/hdd-idle.service
 	sed -e s,/usr/local,$(PREFIX),g -i $(PREFIX)/lib/systemd/system/hdd-idle.service
 	-systemctl daemon-reload
 	-systemctl enable hdd-idle
