@@ -3,12 +3,15 @@
 Linux daemon-style utility that watches read/write completion counters in
 `/proc/diskstats` and triggers suspending (spindown, standby, etc.) for
 matching drives when their counters stop changing. It also forces a suspend
-attempt every configured number of cycles.
+attempt every configured number of cycles. This might be helpful to bring
+certain HDDs down which might be awaken unbeknownst to IO counters (like
+old USB drives).
 
 ## Build
 
 ```sh
 cargo build --release
+make install
 ```
 
 The executable is written to `target/release/hdd-idle`.
