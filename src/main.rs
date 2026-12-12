@@ -60,6 +60,9 @@ fn run(cli: Cli) -> Result<()> {
     let interval = Duration::from_secs(cli.interval as u64);
     let force_cycles = cli.force_cycles as u64;
     let mut previous: HashMap<PathBuf, DiskStats> = HashMap::new();
+    // This counter is provided by kernels with suspend statistics enabled.
+    // Keep the last value so a change reveals a suspend/resume between cycles.
+    let mut previous_suspend_count = read_suspend_success_count().ok();
     let mut cycle: u64 = 0;
 
     debug!(
@@ -71,6 +74,26 @@ fn run(cli: Cli) -> Result<()> {
         thread::sleep(interval);
         cycle = cycle.wrapping_add(1);
         let force = (force_cycles > 0) && cycle.is_multiple_of(force_cycles);
+
+        let suspend_count = match read_suspend_success_count() {
+            Ok(count) => Some(count),
+            Err(err) => {
+                debug!("cannot read sysfs suspend counter: {err}");
+                None
+            }
+        };
+        let resumed = match (previous_suspend_count, suspend_count) {
+            (Some(previous_count), Some(current_count)) => previous_count != current_count,
+            _ => false,
+        };
+        if let Some(count) = suspend_count {
+            previous_suspend_count = Some(count);
+        }
+        if resumed {
+            debug!("system suspend/resume detected; discarding previous disk statistics and rechecking in the next cycle");
+            previous.clear();
+            continue;
+        }
 
         let current = match read_diskstats(&pattern) {
             Ok(stats) => stats,
@@ -126,6 +149,17 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+/// Read the kernel's cumulative count of successful system suspend cycles.
+fn read_suspend_success_count() -> Result<u64> {
+    let path = "/sys/power/suspend_stats/success";
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("reading {path}"))?;
+    contents
+        .trim()
+        .parse()
+        .with_context(|| format!("parsing suspend counter from {path}"))
 }
 
 fn read_diskstats(pattern: &Pattern) -> Result<HashMap<PathBuf, DiskStats>> {
