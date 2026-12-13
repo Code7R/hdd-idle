@@ -201,11 +201,41 @@ fn read_diskstats(pattern: &Pattern) -> Result<HashMap<PathBuf, DiskStats>> {
     Ok(result)
 }
 
-const HDIO_DRIVE_CMD: libc::c_ulong = 0x031f;
-const WIN_CHECKPOWERMODE1: u8 = 0xe5;
-const WIN_CHECKPOWERMODE2: u8 = 0x98;
-const WIN_STANDBYNOW1: u8 = 0xe0;
-const WIN_STANDBYNOW2: u8 = 0x94;
+// Linux SG_IO ioctl and ATA PASS-THROUGH(16) constants.
+const SG_IO: libc::c_ulong = 0x2285;
+const SG_DXFER_NONE: i32 = -1;
+const ATA_PASS_THROUGH_16: u8 = 0x85;
+const ATA_PROTOCOL_NON_DATA: u8 = 0x06;
+const ATA_CHECK_POWER_MODE: u8 = 0xe5;
+const ATA_CHECK_POWER_MODE_2: u8 = 0x98;
+const ATA_STANDBY_IMMEDIATE: u8 = 0xe0;
+
+// Layout of Linux's struct sg_io_hdr (include/scsi/sg.h).
+#[repr(C)]
+struct SgIoHdr {
+    interface_id: i32,
+    dxfer_direction: i32,
+    cmd_len: u8,
+    mx_sb_len: u8,
+    iovec_count: u16,
+    dxfer_len: u32,
+    dxferp: *mut libc::c_void,
+    cmdp: *mut u8,
+    sbp: *mut u8,
+    timeout: u32,
+    flags: u32,
+    pack_id: i32,
+    usr_ptr: *mut libc::c_void,
+    status: u8,
+    masked_status: u8,
+    msg_status: u8,
+    sb_len_wr: u8,
+    host_status: u16,
+    driver_status: u16,
+    resid: i32,
+    duration: u32,
+    info: u32,
+}
 
 fn open_device(device: &Path) -> std::io::Result<File> {
     OpenOptions::new()
@@ -215,61 +245,117 @@ fn open_device(device: &Path) -> std::io::Result<File> {
 }
 
 fn power_mode(file: &File, device: &Path) -> PowerMode {
-    let mut args = [WIN_CHECKPOWERMODE1, 0, 0, 0];
-    if drive_cmd(file.as_raw_fd(), &mut args).is_ok() {
-        return decode_power_mode(&args);
-    }
-
-    args = [WIN_CHECKPOWERMODE2, 0, 0, 0];
-    match drive_cmd(file.as_raw_fd(), &mut args) {
-        Ok(()) => decode_power_mode(&args),
-        Err(err) if err.raw_os_error() == Some(libc::EIO) && args[0] == 0 && args[1] == 0 => {
-            PowerMode::StandbyOrSleeping
+    for command in [ATA_CHECK_POWER_MODE, ATA_CHECK_POWER_MODE_2] {
+        match ata_pass_through(file, command) {
+            Ok(result) => {
+                return match result.sector_count {
+                    Some(0xff) => PowerMode::Active,
+                    Some(_) => PowerMode::StandbyOrSleeping,
+                    None => {
+                        debug!("SG_IO returned no ATA registers for {}", device.display());
+                        PowerMode::Unknown
+                    }
+                };
+            }
+            Err(err) => debug!("ATA CHECK POWER MODE 0x{command:02x} failed for {}: {err}", device.display()),
         }
-        Err(err) => {
-            debug!("power-mode ioctl failed for {}: {err}", device.display());
-            PowerMode::Unknown
-        }
     }
+    PowerMode::Unknown
 }
 
-fn drive_cmd(fd: std::os::fd::RawFd, args: &mut [u8; 4]) -> std::io::Result<()> {
-    // SAFETY: fd is an open block-device descriptor and args points to a writable
-    // HDIO_DRIVE_CMD command/result buffer for the duration of the ioctl call.
-    let result = unsafe { libc::ioctl(fd, HDIO_DRIVE_CMD, args.as_mut_ptr()) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+struct AtaResult {
+    sector_count: Option<u8>,
 }
 
-fn decode_power_mode(args: &[u8; 4]) -> PowerMode {
-    if args[2] == 0xff {
-        PowerMode::Active
-    } else {
-        PowerMode::StandbyOrSleeping
+fn ata_pass_through(file: &File, ata_command: u8) -> std::io::Result<AtaResult> {
+    let mut cdb = [0u8; 16];
+    cdb[0] = ATA_PASS_THROUGH_16;
+    cdb[1] = ATA_PROTOCOL_NON_DATA;
+    cdb[2] = 0x20; // CK_COND: request ATA registers in sense data.
+    cdb[13] = 0x40; // ATA device register.
+    cdb[14] = ata_command;
+
+    let mut sense = [0u8; 64];
+    let mut hdr = SgIoHdr {
+        interface_id: b'S' as i32,
+        dxfer_direction: SG_DXFER_NONE,
+        cmd_len: cdb.len() as u8,
+        mx_sb_len: sense.len() as u8,
+        iovec_count: 0,
+        dxfer_len: 0,
+        dxferp: std::ptr::null_mut(),
+        cmdp: cdb.as_mut_ptr(),
+        sbp: sense.as_mut_ptr(),
+        timeout: 15_000,
+        flags: 0,
+        pack_id: 0,
+        usr_ptr: std::ptr::null_mut(),
+        status: 0,
+        masked_status: 0,
+        msg_status: 0,
+        sb_len_wr: 0,
+        host_status: 0,
+        driver_status: 0,
+        resid: 0,
+        duration: 0,
+        info: 0,
+    };
+
+    // SAFETY: hdr, CDB, and sense buffer remain valid and writable for ioctl.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), SG_IO, &mut hdr) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
     }
+    if hdr.host_status != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("SG_IO host status {:#x}", hdr.host_status),
+        ));
+    }
+
+    if hdr.status != 0 && !(hdr.status == 0x02 && (hdr.driver_status & 0x0f) == 0x08) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("SG_IO status={:#x}, driver_status={:#x}", hdr.status, hdr.driver_status),
+        ));
+    }
+
+    let sense_len = usize::from(hdr.sb_len_wr).min(sense.len());
+    Ok(AtaResult {
+        sector_count: ata_sector_count_from_sense(&sense[..sense_len]),
+    })
+}
+
+/// Extract the ATA sector-count register from an ATA Return Descriptor (0x09).
+fn ata_sector_count_from_sense(sense: &[u8]) -> Option<u8> {
+    if sense.len() < 8 {
+        return None;
+    }
+    let (mut offset, end) = match sense[0] & 0x7f {
+        0x72 | 0x73 => (8usize, sense.len()),
+        0x70 | 0x71 => (8usize, (8usize + usize::from(*sense.get(7)?)).min(sense.len())),
+        _ => return None,
+    };
+    while offset + 2 <= end {
+        let descriptor_type = sense[offset];
+        let descriptor_len = usize::from(sense[offset + 1]);
+        let next = offset + 2 + descriptor_len;
+        if next > end {
+            break;
+        }
+        if descriptor_type == 0x09 && descriptor_len >= 0x0c {
+            // Descriptor offsets: 0 type, 1 length, 2 extend, 3 error,
+            // 4-5 sector count (high/low); the low byte is at offset 5.
+            return Some(sense[offset + 5]);
+        }
+        offset = next;
+    }
+    None
 }
 
 fn suspend(file: &File, device: &Path) {
-    let mut args = [WIN_STANDBYNOW1, 0, 0, 0];
-    match drive_cmd(file.as_raw_fd(), &mut args) {
-        Ok(()) => {
-            debug!("device suspended: {}", device.display());
-            return;
-        }
-        Err(err) => {
-            debug!(
-                "STANDBY IMMEDIATE 0xe0 failed for {}: {err}; trying 0x94",
-                device.display()
-            );
-        }
-    }
-
-    args = [WIN_STANDBYNOW2, 0, 0, 0];
-    match drive_cmd(file.as_raw_fd(), &mut args) {
-        Ok(()) => debug!("device suspended: {}", device.display()),
-        Err(err) => error!("standby ioctl failed for {}: {err}", device.display()),
+    match ata_pass_through(file, ATA_STANDBY_IMMEDIATE) {
+        Ok(_) => debug!("STANDBY IMMEDIATE submitted through SG_IO: {}", device.display()),
+        Err(err) => error!("SG_IO STANDBY IMMEDIATE failed for {}: {err}", device.display()),
     }
 }
